@@ -535,6 +535,7 @@
 
       <h4>New in v1.4</h4>
       <ul>
+        <li><b>Blind 12-lead for testing.</b> The 12-lead no longer prints the rhythm/STEMI name at the top by default, so students interpret it themselves. Flip "Show rhythm label on 12-lead" in the Control Room to reveal it for debrief.</li>
         <li><b>Torsades de pointes</b> — a new polymorphic VT with the classic twisting-around-the-baseline morphology; it's shockable (unsynchronized) and decompensates under auto-physiology.</li>
         <li><b>Bronchospasm capnography</b> — a Quick Events toggle that switches EtCO₂ to the classic "shark-fin" waveform (prolonged, up-sloping expiration with no plateau) for asthma/COPD scenarios.</li>
         <li><b>Heart rate from the pulse ox alone</b> — with just the SpO₂ probe connected (no ECG leads), the monitor now shows a pulse-derived HR. BLS crews get a rate before ALS arrives and applies the cardiac monitor.</li>
@@ -558,6 +559,7 @@
       <h4>Connectivity &amp; reliability</h4>
       <ul>
         <li><b>Fixed "connecting forever."</b> Devices now sync through multiple servers at once, so they pair reliably on restrictive, guest, and international networks.</li>
+        <li><b>Port-443 firewall fallback.</b> Added a standard-HTTPS (443) sync path so the control + monitor pair even on strict corporate/hospital/VPN networks that block the usual sync ports.</li>
         <li>Clear failure message if no server is reachable, instead of an endless "connecting…".</li>
       </ul>
 
@@ -821,6 +823,9 @@
         <button class="startbtn" id="acq12">📈 Acquire 12-Lead</button>
         <button class="cyclebtn" id="close12">✕ Close 12-Lead</button>
       </div>
+      <div style="margin-top:10px" class="toggle">
+        <div class="switch" id="swShowLabel"></div><span>Show rhythm label on 12-lead (off = students interpret blind)</span>
+      </div>
       <div style="font-size:11px;color:var(--dim);margin-top:6px">Pick a STEMI site (or None for a normal 12-lead), then Acquire — the 12-lead shows ST elevation in the matching leads and pops up on the monitor. Works with any underlying rhythm.</div>
     </div>
 
@@ -982,7 +987,7 @@ const STATE = {
   // closed-loop physiology (instructor authority = control) — on by default
   autoPhys:true,
   // display options
-  tempC:false, etco2On:true, bronch:false,
+  tempC:false, etco2On:true, bronch:false, show12Label:false,
   // chest compressions in progress (overlays compression artifact on the ECG)
   cpr:false
 };
@@ -1032,12 +1037,14 @@ const BROKERS=[
 ];
 let mqttPool=[], bc=null;
 const onState=[], onSignal=[], seenSignals=[];
-function anyConnected(){ return mqttPool.some(c=>c&&c.connected); }
+function anyConnected(){ return mqttPool.some(c=>c&&c.connected) || (typeof SB_RT!=="undefined" && SB_RT.connected()); }
 
 function broadcast(){
-  const payload=JSON.stringify(Object.assign({__src:CLIENTID}, STATE));  // tag sender so we can ignore our own echo
+  const stateObj=Object.assign({__src:CLIENTID}, STATE);                 // tag sender so we can ignore our own echo
+  const payload=JSON.stringify(stateObj);
   mqttPool.forEach(c=>{ try{ if(c&&c.connected) c.publish(TOPIC(),payload,{retain:true}); }catch(e){} });
   try{ if(bc) bc.postMessage(payload); }catch(e){}
+  try{ if(typeof SB_RT!=="undefined") SB_RT.state(stateObj); }catch(e){}   // port-443 fallback (Supabase Realtime)
   // push straight into the embedded Control-Room preview iframe (same-origin, always reliable)
   try{ const pf=document.getElementById("pvIframe"); if(pf&&pf.contentWindow) pf.contentWindow.postMessage({__ffstate:payload},location.origin); }catch(e){}
 }
@@ -1047,6 +1054,7 @@ function sendSignal(obj){
   obj.from=CLIENTID; obj.sid=Math.random().toString(16).slice(2,10);
   const s=JSON.stringify(obj);
   mqttPool.forEach(c=>{ try{ if(c&&c.connected) c.publish(RTOPIC(),s); }catch(e){} });
+  try{ if(typeof SB_RT!=="undefined") SB_RT.signal(obj); }catch(e){}
 }
 
 function connect(){
@@ -1082,6 +1090,7 @@ function connect(){
       }
     });
   });
+  try{ SB_RT.start(); }catch(e){}            // also bring up the port-443 (Supabase Realtime) fallback
   setConn(false);
   // if nothing connects, say so plainly instead of an endless "connecting…"
   setTimeout(()=>{ if(!anyConnected()){ const p=document.getElementById("cConn");
@@ -1093,6 +1102,40 @@ function setConn(ok){
   const pill=document.getElementById("cConn");
   if(pill){ pill.textContent=ok?"● connected · room "+ROOM:"connecting…"; pill.classList.toggle("on",ok); }
 }
+
+// ---------------------------------------------------------------------------
+// Port-443 fallback transport: Supabase Realtime (Phoenix broadcast). Runs
+// ALONGSIDE the MQTT brokers. Public MQTT brokers use non-standard ports
+// (8084/8884/8081) that strict corporate/hospital/VPN firewalls block; Supabase
+// Realtime rides standard WSS/443, which those networks allow — so control and
+// monitor still pair even when every MQTT broker is unreachable.
+// ---------------------------------------------------------------------------
+const SB_RT=(()=>{
+  let ws=null, ref=0, joined=false, hbT=null, reT=null, topic=null;
+  const base=()=> (typeof SUPA_URL!=="undefined"?SUPA_URL:"");
+  const key =()=> (typeof SUPA_KEY!=="undefined"?SUPA_KEY:"");
+  const wsurl=()=> base().replace(/^http/,"ws")+"/realtime/v1/websocket?apikey="+encodeURIComponent(key())+"&vsn=1.0.0";
+  const send=o=>{ try{ if(ws&&ws.readyState===1) ws.send(JSON.stringify(o)); }catch(e){} };
+  function pub(ev,payload){ if(!joined) return; send({topic,event:"broadcast",payload:{type:"broadcast",event:ev,payload},ref:String(++ref)}); }
+  function schedule(){ clearTimeout(reT); reT=setTimeout(start,3000); }
+  function start(){
+    if(!base()||!key()) return;
+    topic="realtime:ff-"+ROOM;
+    try{ ws=new WebSocket(wsurl()); }catch(e){ return schedule(); }
+    ws.onopen=()=>{ send({topic,event:"phx_join",payload:{config:{broadcast:{self:false}}},ref:String(++ref)});
+      clearInterval(hbT); hbT=setInterval(()=>send({topic:"phoenix",event:"heartbeat",payload:{},ref:String(++ref)}),25000); };
+    ws.onmessage=e=>{ let m; try{m=JSON.parse(e.data);}catch(_){return;}
+      if(m.event==="phx_reply" && m.payload && m.payload.status==="ok" && !joined){ joined=true; setConn(true); if(ROLE==="control") broadcast(); }
+      else if(m.event==="broadcast" && m.payload){ const ev=m.payload.event, pl=m.payload.payload;
+        if(ev==="state"){ try{ if(pl && pl.__src!==CLIENTID) applyState(pl); }catch(_){ } }
+        else if(ev==="sig"){ try{ const mm=pl; if(mm && mm.from!==CLIENTID){ if(mm.sid){ if(seenSignals.indexOf(mm.sid)>=0) return; seenSignals.push(mm.sid); if(seenSignals.length>256) seenSignals.shift(); } onSignal.forEach(f=>f(mm)); } }catch(_){ } }
+      }
+    };
+    ws.onclose=()=>{ joined=false; clearInterval(hbT); setConn(anyConnected()); schedule(); };
+    ws.onerror=()=>{ try{ ws.close(); }catch(e){} };
+  }
+  return { start, connected:()=>joined, state:pl=>pub("state",pl), signal:pl=>pub("sig",pl) };
+})();
 
 /* =========================================================================
    ECG / RHYTHM ENGINE
@@ -1997,7 +2040,7 @@ function renderTwelveLead(){
   const ov=document.getElementById("twelve"); ov.classList.add("show");
   let lab=(RHYTHMS[STATE.rhythm]&&RHYTHMS[STATE.rhythm].label)||"Sinus";
   const sEff=stemiSiteEff(); if(sEff) lab+=" — "+sEff.toUpperCase()+" STEMI";
-  document.getElementById("tvInfo").textContent=new Date().toLocaleString()+"   HR "+(STATE.rhythm==="asystole"?0:STATE.hr)+"   "+lab;
+  document.getElementById("tvInfo").textContent=new Date().toLocaleString()+"   HR "+(STATE.rhythm==="asystole"?0:STATE.hr)+(STATE.show12Label?("   "+lab):"");
   const cv=document.getElementById("cTwelve"), ctx=cv.getContext("2d"), dpr=devicePixelRatio;
   const r=cv.getBoundingClientRect(), W=cv.width=r.width*dpr, H=cv.height=r.height*dpr;
   ctx.fillStyle="#fff"; ctx.fillRect(0,0,W,H);
@@ -2265,6 +2308,7 @@ function runControl(){
     document.getElementById("swPea").classList.toggle("on",STATE.pea);
     document.getElementById("swAline").classList.toggle("on",STATE.aline);
     {const e=document.getElementById("swBronch"); if(e) e.classList.toggle("on",!!STATE.bronch);}
+    {const e=document.getElementById("swShowLabel"); if(e) e.classList.toggle("on",!!STATE.show12Label);}
     document.getElementById("swSync").classList.toggle("on",STATE.sync);
     document.getElementById("swAutoConv").classList.toggle("on",STATE.autoConvert);
     document.getElementById("swPacer").classList.toggle("on",STATE.pacerOn);
@@ -2279,6 +2323,8 @@ function runControl(){
   document.getElementById("swPulse").onclick=e=>{STATE.pulse=!STATE.pulse;e.target.classList.toggle("on",STATE.pulse);push(null);};
   document.getElementById("swAline").onclick=e=>{STATE.aline=!STATE.aline;e.target.classList.toggle("on",STATE.aline);push("A-line "+(STATE.aline?"placed":"removed"));};
   document.getElementById("swBronch").onclick=e=>{STATE.bronch=!STATE.bronch;e.currentTarget.classList.toggle("on",STATE.bronch);push("Bronchospasm capnography "+(STATE.bronch?"ON (shark-fin)":"OFF"));};
+  {const e=document.getElementById("swShowLabel"); if(e) e.classList.toggle("on",!!STATE.show12Label);}
+  document.getElementById("swShowLabel").onclick=e=>{STATE.show12Label=!STATE.show12Label;e.currentTarget.classList.toggle("on",STATE.show12Label);push("12-lead rhythm label "+(STATE.show12Label?"shown":"hidden"));};
   document.getElementById("swPea").onclick=e=>{STATE.pea=!STATE.pea;e.target.classList.toggle("on",STATE.pea);push("PEA "+STATE.pea);};
 
   /* ---- defibrillation / cardioversion ---- */
@@ -2456,7 +2502,7 @@ function runControl(){
     if(nibpTimer){clearInterval(nibpTimer);nibpTimer=null;} document.getElementById("nibpAuto").value="0";
     setMany({rhythm:"sinus",hr:80,spo2:98,rr:16,etco2:38,sys:120,dia:80,temp:98.6,perfusion:100,
       pulse:false,pea:false,aline:false,sync:false,autoConvert:true,convertTo:"sinus",
-      cpr:false,tempC:false,etco2On:true,bronch:false,stemiSite:"none",
+      cpr:false,tempC:false,etco2On:true,bronch:false,show12Label:false,stemiSite:"none",
       pacerOn:false,pacerRate:70,pacerMa:0,captureMa:60,shockEnergy:200});
     STATE.blankSeq=(STATE.blankSeq||0)+1;      // tell the student monitor to disconnect all monitoring
     push("reset for new group");
@@ -2827,7 +2873,7 @@ function runMobileMonitor(){
     if(W>H){ const cols=4,rows=3,cw=W/cols,ch=(H*0.8)/rows; for(let ri=0;ri<rows;ri++)for(let ci=0;ci<cols;ci++)drawLead(LEAD12[ri][ci],ci*cw,ri*ch,cw,ch,2.5); drawLead("II",0,H*0.8,W,H*0.2,10); }
     else { const grid=[["I","aVR"],["II","aVL"],["III","aVF"],["V1","V2"],["V3","V4"],["V5","V6"]]; const cols=2,rows=6,cw=W/cols,ch=H/rows; for(let ri=0;ri<rows;ri++)for(let ci=0;ci<cols;ci++)drawLead(grid[ri][ci],ci*cw,ri*ch,cw,ch,2.0); }
     let lab=(RHYTHMS[STATE.rhythm]&&RHYTHMS[STATE.rhythm].label)||"Sinus"; const sEff=stemiSiteEff(); if(sEff)lab+=" — "+sEff.toUpperCase()+" STEMI";
-    $("mm12info").textContent="HR "+(STATE.rhythm==="asystole"?0:STATE.hr)+" · "+lab+" · "+new Date().toLocaleTimeString(); }
+    $("mm12info").textContent="HR "+(STATE.rhythm==="asystole"?0:STATE.hr)+(STATE.show12Label?(" · "+lab):"")+" · "+new Date().toLocaleTimeString(); }
   $("mm12acq").onclick=render12;
   window.addEventListener("resize",()=>{ if($("sc12").classList.contains("active")) setTimeout(render12,80); });
 
